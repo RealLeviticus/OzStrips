@@ -1,13 +1,17 @@
 using System;
 using System.Collections.Generic;
+using System.Data;
+using System.Diagnostics.Metrics;
 using System.Drawing;
 using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Media;
 using System.Reflection;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using System.Windows.Input;
+using GUI.Connector;
 using MaxRumsey.OzStripsPlugin.GUI.Controls;
 using MaxRumsey.OzStripsPlugin.GUI.Shared;
 using vatsys;
@@ -17,14 +21,41 @@ namespace MaxRumsey.OzStripsPlugin.GUI;
 /// <summary>
 /// ViewModel equivalent for the MainForm.
 /// </summary>
-public class MainFormController : IDisposable
+public class MainFormController : IDisposable, IStripsWindow
 {
     private FormWindowState _lastState = FormWindowState.Minimized;
     private bool _postresizechecked = true;
     private string _clientsOnline = string.Empty;
     private string _layoutName = "All";
 
-    private readonly string _defaultLayoutName;
+    private string _requestedDefaultLayoutName;
+
+    private string DefaultLayoutName
+    {
+        get
+        {
+            if (_bayManager is null)
+            {
+                return _layoutName;
+            }
+
+            if (_mainForm.AerodromeManager.ReturnLayouts(_mainForm.AerodromeManager.GetAerodromeType(_bayManager.AerodromeName)).Any(x => x.Name == _requestedDefaultLayoutName))
+            {
+                return _requestedDefaultLayoutName;
+            }
+            else
+            {
+                return "All";
+            }
+        }
+
+        set
+        {
+            _requestedDefaultLayoutName = value;
+        }
+    }
+
+    private Counter<int> _changedAerodromeMeter = Telemetry.Meter.CreateCounter<int>("changed_aerodrome", "changes", "Number of times the aerodrome has been changed");
 
     private readonly MainForm _mainForm;
     private readonly Timer _timer;
@@ -35,6 +66,8 @@ public class MainFormController : IDisposable
     private bool _readyForConnection;
     private bool _permitPDCSound = true;
     private Action<object, EventArgs>? _defaultLayout;
+    private Font? _connWindowFont;
+    private readonly StringFormat _connWindowFormat = new() { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
 
     /// <summary>
     /// Gets the current instance of the MainForm controller.
@@ -98,8 +131,8 @@ public class MainFormController : IDisposable
         _timer.Start();
         _mainForm.AerodromeManager.InitialiseOnNewWindow();
 
-        _defaultLayoutName = _mainForm.AerodromeManager.Settings?.DefaultLayout ?? "All";
-        _layoutName = _defaultLayoutName;
+        DefaultLayoutName = _mainForm.AerodromeManager.Settings?.DefaultLayout ?? "All";
+        _layoutName = DefaultLayoutName;
     }
 
     /// <summary>
@@ -169,7 +202,9 @@ public class MainFormController : IDisposable
     /// </summary>
     public void SetTitle()
     {
-        _mainForm.Title = $"OzStrips :: {_bayManager.AerodromeName}-{_socketConn.Server} :: {_layoutName}";
+        var suffix = string.IsNullOrEmpty(_socketConn.AIT.Suffix) ? "VATSIM" : _socketConn.AIT.Suffix;
+
+        _mainForm.Title = $"OzStrips :: {_bayManager.AerodromeName}-{suffix} :: {_layoutName}";
     }
 
     /// <summary>
@@ -184,6 +219,9 @@ public class MainFormController : IDisposable
 
     private void AerodromeStateChanged(object sender, EventArgs e)
     {
+        using var activity = Telemetry.ActivitySource.StartActivity("AerodromeStateChanged");
+        activity?.AddTag("aerodrome", _bayManager.AerodromeName);
+
         SetClientList(_bayManager.AerodromeState.Connections);
         _mainForm.StatusPanel.Invalidate();
 
@@ -211,10 +249,12 @@ public class MainFormController : IDisposable
 
     private void AerodromeTypeChanged(object sender, EventArgs e)
     {
+        using var activity = Telemetry.ActivitySource.StartActivity("AerodromeTypeChanged");
+
         _mainForm.ViewListToolStrip.DropDownItems.Clear();
 
         var layouts = _mainForm.AerodromeManager.ReturnLayouts(_mainForm.AerodromeManager.GetAerodromeType(_bayManager.AerodromeName));
-        var bays = layouts.First(x => x.Name == _defaultLayoutName).Elements.Select(x => x.Bay);
+        var bays = layouts.First(x => x.Name == DefaultLayoutName).Elements.Select(x => x.Bay);
 
         var circuitBayDefined = bays.Any(x => x?.Circuit == true);
         var coordinatorBayDefined = bays.Any(x => x?.Coordinator == true);
@@ -287,7 +327,7 @@ public class MainFormController : IDisposable
                 SetTitle();
             };
 
-            if (layout.Name == _defaultLayoutName)
+            if (layout.Name == DefaultLayoutName)
             {
                 _bayManager.BayRepository.SetLayout(action);
                 _defaultLayout = action;
@@ -341,21 +381,25 @@ public class MainFormController : IDisposable
     /// Marks whether or not a connection is ready to be established to the server.
     /// </summary>
     /// <param name="readyForConnection">Whether or not a connection can be made.</param>
-    public void MarkConnectionReadiness(bool readyForConnection)
+    public async void MarkConnectionReadiness(bool readyForConnection)
     {
+        using var activity = Telemetry.ActivitySource.StartActivity("MarkedConnectionReady");
+
         try
         {
             SetCircuitToolStripStatus();
             _readyForConnection = readyForConnection;
             if (_readyForConnection)
             {
-                _socketConn.Connect();
+                await _socketConn.Connect();
             }
         }
         catch (Exception ex)
         {
             Util.LogError(ex);
         }
+
+        activity?.SetStatus(System.Diagnostics.ActivityStatusCode.Ok);
     }
 
     /// <summary>
@@ -378,15 +422,20 @@ public class MainFormController : IDisposable
     /// Sets the current aerodrome. Called by the GUI, and subsequently calls SetAerodrome() for various managers.
     /// </summary>
     /// <param name="name">The aerodrome name.</param>
-    public void SetAerodrome(string name)
+    public async void SetAerodrome(string name)
     {
+        using var activity = Telemetry.ActivitySource.StartActivity("SetAerodrome");
+        activity?.SetTag("aerodrome.code", name);
+        _changedAerodromeMeter.Add(1, new KeyValuePair<string, object?>("aerodrome", name));
+
         try
         {
             if (_bayManager != null)
             {
+                _socketConn.MarkDesynchronised();
                 _bayManager.PurgeDataAndSetNewAerodrome(name, _socketConn);
                 SetCircuitToolStripStatus();
-                _socketConn.SubscribeToAerodrome();
+                _ = _socketConn.SubscribeToAerodrome();
                 _mainForm.AerodromeLabel.Text = name;
                 SetATISCode("Z");
                 _mainForm.AerodromeManager.ConfigureAerodromeListForNewAerodrome(name);
@@ -492,6 +541,8 @@ public class MainFormController : IDisposable
     /// </summary>
     public void DisconnectVATSIM()
     {
+        using var activity = Telemetry.ActivitySource.StartActivity("Disconnect");
+
         try
         {
             _bayManager.WipeStrips();
@@ -509,9 +560,10 @@ public class MainFormController : IDisposable
     /// </summary>
     /// <param name="sender">Sending object.</param>
     /// <param name="e">EventArgs.</param>
-    public void ForceStrip(object? sender, EventArgs? e)
+    /// <returns>Task.</returns>
+    public async Task ForceStrip(object? sender, EventArgs? e)
     {
-        _bayManager.ForceStrip(_socketConn);
+        await _bayManager.ForceStrip(_socketConn);
     }
 
     /// <summary>
@@ -519,11 +571,13 @@ public class MainFormController : IDisposable
     /// </summary>
     /// <param name="fdr">The flgiht data record.</param>
     /// <remarks>Triggered from Connector plugin.</remarks>
-    public void UpdateFDR(FDP2.FDR fdr)
+    /// <returns>Task.</returns>
+    public async Task UpdateFDR(FDP2.FDR fdr)
     {
+        using var activity = Telemetry.ActivitySource.StartActivity("FDRUpdateReceived");
         try
         {
-            var strip = _bayManager.StripRepository.UpdateFDR(fdr, _bayManager, _socketConn);
+            var strip = await _bayManager.StripRepository.UpdateFDR(fdr, _bayManager, _socketConn);
 
             var pilot = Network.GetOnlinePilots.Find(x => x.Callsign == fdr.Callsign);
 
@@ -744,7 +798,7 @@ public class MainFormController : IDisposable
     /// <summary>
     /// Opens the defined input field.
     /// </summary>
-    /// <param name="strip">Strip,</param>
+    /// <param name="strip">Strip.</param>
     /// <param name="type">Label name.</param>
     public static void OpenWindow(Strip strip, string type)
     {
@@ -1098,10 +1152,10 @@ public class MainFormController : IDisposable
     /// </summary>
     public void SetCircuitToolStripStatus()
     {
-        var isRadarTower = string.IsNullOrEmpty(_mainForm.AerodromeManager.GetAerodromeType(_bayManager.AerodromeName));
+        var circuitBayEnabled = _mainForm.AerodromeManager.CircuitBayEnabled(_bayManager.AerodromeName);
         var canSend = _socketConn.HaveSendPerms;
 
-        _mainForm.ToggleCircuitToolStrip.Enabled = isRadarTower && canSend;
+        _mainForm.ToggleCircuitToolStrip.Enabled = circuitBayEnabled && canSend;
     }
 
     /// <summary>
@@ -1122,35 +1176,28 @@ public class MainFormController : IDisposable
             var g = e.Graphics;
             g.Clear(Color.Purple);
 
-            using var coreBrush = new SolidBrush(_socketConn.Connected ? Color.Green : Color.OrangeRed);
+            using var coreBrush = new SolidBrush(_socketConn.State switch
+            {
+                SocketConn.ConnectionState.RECONNECTING => Color.Orange,
+                SocketConn.ConnectionState.CONNECTED => Color.Green,
+                SocketConn.ConnectionState.DISCONNECTED => Color.OrangeRed,
+                _ => Color.OrangeRed,
+            });
             var outerColor = _bayManager.AerodromeState.Connections?.Count > 1 ? Color.Blue : coreBrush.Color;
             using var outerBrush = new SolidBrush(outerColor);
             using var textBrush = new SolidBrush(Color.Black);
 
-            Font? font;
             try
             {
-                font = new Font("Terminus (TTF)", 12F, FontStyle.Bold);
+                _connWindowFont ??= new Font("Terminus (TTF)", 12F, FontStyle.Bold);
             }
-            catch (ArgumentException)
+            catch
             {
-                font = SystemFonts.DefaultFont;
             }
 
-            try
-            {
-                g.FillRectangle(outerBrush, e.ClipRectangle);
-                g.FillRectangle(coreBrush, e.ClipRectangle.X + borderWidth, e.ClipRectangle.Y + borderWidth, e.ClipRectangle.Width - (borderWidth * 2), e.ClipRectangle.Height - (borderWidth * 2));
-                var fmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
-                g.DrawString("CONN STAT", font, textBrush, e.ClipRectangle, fmt);
-            }
-            finally
-            {
-                if (font != SystemFonts.DefaultFont)
-                {
-                    font?.Dispose();
-                }
-            }
+            g.FillRectangle(outerBrush, e.ClipRectangle);
+            g.FillRectangle(coreBrush, e.ClipRectangle.X + borderWidth, e.ClipRectangle.Y + borderWidth, e.ClipRectangle.Width - (borderWidth * 2), e.ClipRectangle.Height - (borderWidth * 2));
+            g.DrawString("CONN STAT", _connWindowFont ?? Form.DefaultFont, textBrush, e.ClipRectangle, _connWindowFormat);
         }
         catch (InvalidOperationException)
         {
@@ -1194,7 +1241,7 @@ public class MainFormController : IDisposable
             return;
         }
 
-        var modalChild = new SettingsWindowControl(_socketConn, _mainForm.AerodromeManager.ManuallySetAerodromes);
+        var modalChild = new SettingsWindowControl(_mainForm.AerodromeManager.ManuallySetAerodromes);
         var bm = new BaseModal(modalChild, "OzStrips Settings");
         bm.ReturnEvent += modalChild.ModalReturned;
         bm.Show(_mainForm);
@@ -1245,7 +1292,11 @@ public class MainFormController : IDisposable
         }
 
         _mainForm.AerodromeManager.AerodromeListChanged -= AerodromeListChanged;
-        _socketConn.Dispose();
+
+        _socketConn.DisposeAsync().AsTask().ContinueWith(t => Util.LogError(t.Exception?.InnerException ?? new Exception("Failed to dispose of SocketConn.")), TaskContinuationOptions.NotOnRanToCompletion);
+        Instance = null;
+        _connWindowFont?.Dispose();
+        _connWindowFormat.Dispose();
     }
 
     private void AerodromeListChanged(object sender, EventArgs e)
@@ -1285,6 +1336,43 @@ public class MainFormController : IDisposable
     public object Invoke(Action act)
     {
         return _mainForm.Invoke(act);
+    }
+
+    /// <inheritdoc/>
+    public StripDTO? GetDTO(string callsign)
+    {
+        var strip = _bayManager.StripRepository.GetStrip(callsign);
+
+        return strip is null ? null : (StripDTO)strip;
+    }
+
+    /// <inheritdoc/>
+    public bool InQueue(StripKey key)
+    {
+        var strip = _bayManager.StripRepository.GetStrip(key);
+
+        if (strip is null)
+        {
+            return false;
+        }
+
+        var bay = _bayManager.BayRepository.FindBay(strip);
+
+        if (bay is null)
+        {
+            return false;
+        }
+
+        var stripPos = bay.Strips.FindIndex(x => x.Strip == strip);
+        var barPos = bay.Strips.FindIndex(x => x.BarText == "\a");
+
+        return stripPos < barPos;
+    }
+
+    /// <inheritdoc/>
+    public CDMResultDTO? GetCDMResult(StripKey key)
+    {
+        return _bayManager.AerodromeState.CDMResults.Find(x => x.Aircraft.Key.Matches(key));
     }
 
     /// <summary>

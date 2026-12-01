@@ -9,6 +9,7 @@ using System.Windows.Forms;
 using MaxRumsey.OzStripsPlugin.GUI.DTO;
 using MaxRumsey.OzStripsPlugin.GUI.Properties;
 using MaxRumsey.OzStripsPlugin.GUI.Shared;
+using Microsoft.Extensions.Logging;
 using vatsys;
 
 namespace MaxRumsey.OzStripsPlugin.GUI;
@@ -19,6 +20,8 @@ namespace MaxRumsey.OzStripsPlugin.GUI;
 public class BayRepository(FlowLayoutPanel main, BayManager sender)
 {
     private readonly List<FlowLayoutPanel> _flpVerticalBoards = [];
+
+    private readonly ILogger<BayRepository> _logger = Telemetry.LoggerFactory.CreateLogger<BayRepository>();
 
     private readonly BayManager _bayManager = sender;
 
@@ -52,6 +55,8 @@ public class BayRepository(FlowLayoutPanel main, BayManager sender)
     /// <param name="bayDTO">The bay data.</param>
     public void UpdateOrder(BayDTO bayDTO)
     {
+        _logger.LogDebug("Updating bay order for bay {BayType} with {ItemCount} items", bayDTO.bay, bayDTO.Items.Length);
+
         try
         {
             Bay? bay = null;
@@ -61,19 +66,30 @@ public class BayRepository(FlowLayoutPanel main, BayManager sender)
                 if (currentBay.BayTypes.Contains(bayDTO.bay))
                 {
                     bay = currentBay;
+
+                    /*
+                     * If this is a sub-bay, reject ordering.
+                     */
+                    if (currentBay.BayTypes[0] != bayDTO.bay)
+                    {
+                        _logger.LogDebug("Rejecting bayorder for bay {} in {}", bayDTO.bay, currentBay.Name);
+
+                        return;
+                    }
                 }
             }
 
             if (bay == null)
             {
+                _logger.LogDebug("Failed to find bay.");
                 return;
             }
 
             var list = new List<StripListItem>();
 
-            foreach (var dtoItem in bayDTO.list)
+            foreach (var dtoItem in bayDTO.Items)
             {
-                var listItem = bay.GetListItemByStr(dtoItem);
+                var listItem = bay.GetListItemByBayItem(dtoItem);
                 if (listItem != null)
                 {
                     list.Add(listItem);
@@ -117,16 +133,6 @@ public class BayRepository(FlowLayoutPanel main, BayManager sender)
     /// <param name="strip">The strip to delete.</param>
     public void DeleteStrip(Strip strip)
     {
-        // todo: add force delete server flag.
-
-        /*
-         * Don't send delete messages for deps incase they log back in.
-         */
-        if (strip.DefaultStripType == StripType.ARRIVAL)
-        {
-            strip.SendDeleteMessage();
-        }
-
         FindBay(strip)?.RemoveStrip(strip, true);
         _bayManager.StripRepository.RemoveStrip(strip);
     }
@@ -230,6 +236,7 @@ public class BayRepository(FlowLayoutPanel main, BayManager sender)
     /// <param name="socketConn">Socket connection.</param>
     public void ReloadStrips(SocketConn socketConn)
     {
+        using var activity = Telemetry.ActivitySource.StartActivity("BayRepository.ReloadStrips", System.Diagnostics.ActivityKind.Internal);
         try
         {
             foreach (var strip in _bayManager.StripRepository.Strips)
@@ -250,7 +257,7 @@ public class BayRepository(FlowLayoutPanel main, BayManager sender)
                 bay.ResizeBay();
             }
 
-            socketConn.ReadyForBayData(true);
+            _ = socketConn.SubscribeToAerodrome();
 
             ResizeStripBays();
         }

@@ -1,4 +1,37 @@
 # Changelog
+## v0.9.3
+### Bugfixes
+- Fixed issue with CDM strips keep-alive.
+- Fixed bug where new strips couldn't be queued.
+### Features
+- Instrumented plugin.
+- Added automatic sweatbox detection.
+## v0.9.2
+### Misc Changes
+- Changed SID autofill option to be a regex, and match against current or incoming SID set.
+### Bugfixes
+- Fixed issue with PDCWatcher Window
+- Fixed error message when trying to fetch routes.
+- Fixed occasional error message when window closes.
+## v0.9.1
+### Misc Changes
+- Added destination autofill regex
+- Added NOSE altitude ruleset
+- Added ability to override RADAR Trans to no trans.
+### Bugfixes
+- Fixed temp regex issue for autofill file
+- Allow linebreaks in ATIS debug window
+- Fixed no default layout found
+- Fixed sema4 disposal issue.
+## v0.9.0
+### Misc Changes
+- Added new autofill rule options for YSWS
+- Added ability to toggle circuit bays from non-default aerodrome types.
+- Dropdown text entry will ignore alt + ctrl.
+- Various additional strip items.
+### Server Changes
+- Significant rework of how server connections are handled.
+- Changes how bay content is synced.
 ## v0.8.7
 ### Bugfixes
 - Fixed crash due to missing keybind "friendly name".

@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Security.Policy;
 using System.Text;
 using System.Threading.Tasks;
 using System.Xml.Serialization;
@@ -22,40 +23,93 @@ public class AerodromeSettings
     /// Gets or sets a list of concerned positions.
     /// </summary>
     [XmlArray("ConcernedSectors")]
-    public ConcernedSector[]? ConcernedSectors;
+    public ConcernedSector[]? ConcernedSectors { get; set; }
 
+    /// <summary>
+    /// Gets or sets a list of auto-open positions.
+    /// </summary>
     [XmlArray("AutoOpens")]
-    public AutoOpen[]? AutoOpens;
+    public AutoOpen[]? AutoOpens { get; set; }
 
+    /// <summary>
+    /// Gets or sets a list of default aerodromes.
+    /// </summary>
     [XmlArray("DefaultAerodromes")]
     [XmlArrayItem("Aerodrome")]
-    public string[]? DefaultAerodromes;
+    public string[]? DefaultAerodromes { get; set; }
 
-    public bool InhibitVersionCheck;
+    /// <summary>
+    /// Gets or sets a value indicating whether the version check is inhibited.
+    /// </summary>
+    public bool InhibitVersionCheck { get; set; }
 
+    /// <summary>
+    /// Gets or sets a list of bay types.
+    /// </summary>
     [XmlArray("BayTypes")]
-    public BayType[]? Bays;
+    public BayType[]? Bays { get; set; }
 
+    /// <summary>
+    /// Gets or sets a list of layout definitions.
+    /// </summary>
     [XmlArray("LayoutDefinitions")]
     [XmlArrayItem("LayoutDefinition")]
-    public LayoutDefinition[]? Layouts;
+    public LayoutDefinition[]? Layouts { get; set; }
 
+    /// <summary>
+    /// Gets or sets a list of aerodromes.
+    /// </summary>
     [XmlArray("AerodromeLists")]
     [XmlArrayItem("AerodromeList")]
-    public AerodromeList[]? AerodromeLists;
+    public AerodromeList[]? AerodromeLists { get; set; }
 
+    /// <summary>
+    /// Gets or sets a list of auto-map aerodromes.
+    /// </summary>
     [XmlArray("AutoMapAerodromes")]
     [XmlArrayItem("AutoMapAerodrome")]
-    public AutoMapAerodrome[]? AutoMapAerodromes;
+    public AutoMapAerodrome[]? AutoMapAerodromes { get; set; }
 
-    public string? PDCFormat;
+    /// <summary>
+    /// Gets or sets the default PDC format.
+    /// </summary>
+    public string? PDCFormat { get; set; }
 
-    public string? AerodromeAutoFillLocation;
+    /// <summary>
+    /// Gets or sets the default autofill file path.
+    /// </summary>
+    public string? AerodromeAutoFillLocation { get; set; }
 
+    /// <summary>
+    /// Gets or sets a list of default strip colours.
+    /// </summary>
     [XmlElement("StripColour")]
     public StripColour[]? StripColours { get; set; }
 
+    /// <summary>
+    /// Gets or sets a string when present indicates that nose rules should be used.
+    /// </summary>
+    [XmlElement("UseNose")]
+    public string? UseNose { get; set; }
+
+    /// <summary>
+    /// Gets or sets the default layout.
+    /// </summary>
     public string? DefaultLayout { get; set; }
+
+    /// <summary>
+    /// Gets or sets a list of SIDs that forcefully should not display a radar transition.
+    /// </summary>
+    [XmlArray("InhibitRadarTransSID")]
+    [XmlArrayItem("SID")]
+    public string[] InhibitRadarTransSIDs { get; set; } = [];
+
+    /// <summary>
+    /// Gets or sets a list of SIDs that require a heading to be set.
+    /// </summary>
+    [XmlArray("RequireHeadingSID")]
+    [XmlArrayItem("SID")]
+    public string[] RequireHeadingSIDs { get; set; } = [];
 
     internal static AerodromeSettings? Deserialize(string path)
     {
@@ -104,6 +158,11 @@ public class AerodromeSettings
         return string.Empty;
     }
 
+    /// <summary>
+    /// Loads the aerodrome settings.
+    /// </summary>
+    /// <returns>Aerodrome settings.</returns>
+    /// <exception cref="Exception">Loading error.</exception>
     public static AerodromeSettings? Load()
     {
         var path = Path.Combine(Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location) + @"\AerodromeSettings.xml");
@@ -138,6 +197,9 @@ public class AerodromeSettings
         baseSettings.AutoMapAerodromes = overwrite.AutoMapAerodromes ?? baseSettings.AutoMapAerodromes;
         baseSettings.StripColours = overwrite.StripColours ?? baseSettings.StripColours;
         baseSettings.DefaultLayout = overwrite.DefaultLayout ?? baseSettings.DefaultLayout;
+        baseSettings.InhibitRadarTransSIDs = overwrite.InhibitRadarTransSIDs?.Length > 0 ? overwrite.InhibitRadarTransSIDs : baseSettings.InhibitRadarTransSIDs;
+        baseSettings.RequireHeadingSIDs = overwrite.RequireHeadingSIDs?.Length > 0 ? overwrite.RequireHeadingSIDs : baseSettings.RequireHeadingSIDs;
+        baseSettings.UseNose = overwrite.UseNose ?? baseSettings.UseNose;
 
         return baseSettings;
     }

@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Diagnostics.Metrics;
 using System.Globalization;
 using System.Linq;
 using System.Text;
@@ -16,6 +17,9 @@ namespace MaxRumsey.OzStripsPlugin.GUI;
 public class StripRepository
 {
     private readonly List<Strip> _strips = [];
+
+    private static readonly Counter<int> _fdrUpdateCounter = Telemetry.Meter.CreateCounter<int>("StripRepository.FDRUpdate");
+    private static readonly Counter<int> _createStripCounter = Telemetry.Meter.CreateCounter<int>("StripRepository.FDRUpdate");
 
     /// <summary>
     /// Gets a list of strip controllers.
@@ -75,33 +79,41 @@ public class StripRepository
     /// <param name="socketConn">The socket connection.</param>
     /// <param name="inhibitReorders">Whether or not to inhibit strip reordering.</param>
     /// <returns>The appropriate strip controller for the FDR.</returns>
-    public Strip UpdateFDR(FDR fdr, BayManager bayManager, SocketConn socketConn, bool inhibitReorders = false)
+    public async Task<Strip> UpdateFDR(FDR fdr, BayManager bayManager, SocketConn socketConn, bool inhibitReorders = false)
     {
-        foreach (var controller in Strips)
+        _fdrUpdateCounter.Add(1);
+        try
         {
-            if (controller.FDR.Callsign == fdr.Callsign)
+            foreach (var controller in Strips)
             {
-                if (GetFDRIndex(fdr.Callsign) == -1 && controller.DefaultStripType == StripType.DEPARTURE)
+                if (controller.FDR.Callsign == fdr.Callsign)
                 {
-                    bayManager.BayRepository.DeleteStrip(controller);
-                }
+                    if (GetFDRIndex(fdr.Callsign) == -1 && controller.DefaultStripType == StripType.DEPARTURE)
+                    {
+                        bayManager.BayRepository.DeleteStrip(controller);
+                    }
 
-                // If ades / adep changed, delete and recreate strip.
-                if (controller.ADESADEPPairChanged(fdr))
-                {
-                    bayManager.BayRepository.DeleteStrip(controller);
-                    return CreateStrip(fdr, bayManager, socketConn, inhibitReorders);
-                }
-                else
-                {
-                    controller.FDR = fdr;
-                    controller.UpdateFDR();
-                    return controller;
+                    // If ades / adep changed, delete and recreate strip.
+                    if (controller.ADESADEPPairChanged(fdr))
+                    {
+                        bayManager.BayRepository.DeleteStrip(controller);
+                        return await CreateStrip(fdr, bayManager, socketConn, inhibitReorders);
+                    }
+                    else
+                    {
+                        controller.FDR = fdr;
+                        controller.UpdateFDR();
+                        return controller;
+                    }
                 }
             }
         }
+        catch (Exception ex)
+        {
+            Util.LogError(ex);
+        }
 
-        return CreateStrip(fdr, bayManager, socketConn, inhibitReorders);
+        return await CreateStrip(fdr, bayManager, socketConn, inhibitReorders);
     }
 
     /// <summary>
@@ -111,6 +123,9 @@ public class StripRepository
     /// <param name="bayManager">The bay manager.</param>
     public void UpdateStripData(StripDTO stripDTO, BayManager bayManager)
     {
+        using var activity = Telemetry.ActivitySource.StartActivity("StripRepository.UpdateStripData");
+        activity?.SetTag("ozstrips.callsign", stripDTO.StripKey.Callsign);
+
         // todo: move this to strip class?
         try
         {
@@ -140,6 +155,7 @@ public class StripRepository
                     strip.Crossing = stripDTO.crossing;
                     strip.Controller?.SetCross(false);
                     strip.Ready = stripDTO.ready;
+                    strip.DepartureChanged = stripDTO.DepartureChanged ?? false;
                     strip.OverrideStripType = stripDTO.OverrideStripType;
                     strip.PDCFlags = stripDTO.PDCFlags;
                     strip.InhibitedAlerts = stripDTO.InhibitedAlerts;
@@ -168,14 +184,25 @@ public class StripRepository
     /// <param name="cacheData">The cache data.</param>
     /// <param name="bayManager">The bay manager.</param>
     /// <param name="socketConn">The socket connection.</param>
-    public void LoadCache(List<StripDTO> cacheData, BayManager bayManager, SocketConn socketConn)
+    public void LoadCache(StripDTO[] cacheData, BayManager bayManager, SocketConn socketConn)
     {
+        using var activity = Telemetry.ActivitySource.StartActivity("StripRepository.LoadCache");
         foreach (var stripDTO in cacheData)
         {
             UpdateStripData(stripDTO, bayManager);
         }
+    }
 
-        socketConn.ReadyForBayData();
+    /// <summary>
+    /// Performs a non-destructive synchronization of all entities.
+    /// </summary>
+    /// <param name="conn">Socketconn.</param>
+    public void SoftSyncAll(SocketConn conn)
+    {
+        foreach (var strip in Strips)
+        {
+            conn.SoftSyncStrip(strip);
+        }
     }
 
     /// <summary>
@@ -215,6 +242,7 @@ public class StripRepository
     {
         lock (_strips)
         {
+            _strips.ForEach(strip => strip.Dispose());
             _strips.Clear();
         }
     }
@@ -229,6 +257,8 @@ public class StripRepository
         {
             _strips.Remove(strip);
         }
+
+        strip.Dispose();
     }
 
     /// <summary>
@@ -243,11 +273,15 @@ public class StripRepository
         }
     }
 
-    private static Strip CreateStrip(FDR fdr, BayManager bayManager, SocketConn socketConn, bool inhibitReorders = false)
+    private static async Task<Strip> CreateStrip(FDR fdr, BayManager bayManager, SocketConn socketConn, bool inhibitReorders = false)
     {
+        _createStripCounter.Add(1);
+
         var stripController = new Strip(fdr, bayManager, socketConn);
         bayManager.AddStrip(stripController, true, inhibitReorders);
-        stripController.FetchStripData();
+        socketConn.SoftSyncStrip(stripController);
+
+        await stripController.FetchStripData();
         return stripController;
     }
 }

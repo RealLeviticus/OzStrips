@@ -31,7 +31,6 @@ public class StripDTO
     /// <summary>
     /// Gets or sets the departure frequency.
     /// </summary>
-    [JsonPropertyName("departurefreq")]
     public string DepartureFrequency { get; set; } = string.Empty;
 
     /// <summary>
@@ -74,6 +73,11 @@ public class StripDTO
     /// </summary>
     [JsonPropertyName("ready")]
     public bool ready { get; set; }
+
+    /// <summary>
+    /// Gets or sets a value indicating whether the aircraft departure has bene changed.
+    /// </summary>
+    public bool? DepartureChanged { get; set; }
 
     /// <summary>
     /// Gets or sets the strip key which uniquely identifies the strip.

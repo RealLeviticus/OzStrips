@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
@@ -10,6 +11,7 @@ using System.Windows.Automation;
 using System.Windows.Forms.VisualStyles;
 using MaxRumsey.OzStripsPlugin.GUI.DTO.XML;
 using MaxRumsey.OzStripsPlugin.GUI.Shared;
+using Microsoft.Extensions.Logging;
 using vatsys;
 using YamlDotNet.Core;
 using YamlDotNet.Serialization;
@@ -23,7 +25,10 @@ internal class AutoAssigner
     private readonly string _aerodrome;
     private readonly List<AssignmentRule> _assignmentRules = [];
 
+    private readonly ILogger<AutoAssigner> _logger = Telemetry.LoggerFactory.CreateLogger<AutoAssigner>();
+
     private readonly Regex _rwyNameRegex = new(@"^(\d{2}[LRC]?|[LRC])$");
+    private readonly Regex _tempRegex = new(@"\n?\s*\+?\s*\[?TMP\]?:? (-?\d{1,2})");
 
     internal AutoAssigner(BayManager bayManager)
     {
@@ -35,6 +40,8 @@ internal class AutoAssigner
 
     internal void LoadData(string filePrefix)
     {
+        _logger.LogTrace("Loading assignment rules for {Aerodrome} from {FilePrefix}", _aerodrome, filePrefix);
+
         try
         {
             var deserializer = new DeserializerBuilder()
@@ -62,6 +69,7 @@ internal class AutoAssigner
         }
         catch (Exception ex)
         {
+            _logger.LogError(ex, "Failed to load data.");
             Util.LogError(ex);
         }
     }
@@ -85,6 +93,10 @@ internal class AutoAssigner
 
     internal AssignmentResult DetermineResult(Strip strip)
     {
+        using var activity = Telemetry.ActivitySource.StartActivity("AutoAssigner.DetermineResult", System.Diagnostics.ActivityKind.Internal);
+        activity?.SetTag("ozstrips.aerodrome", _aerodrome);
+        activity?.SetTag("ozstrips.callsign", strip.FDR.Callsign);
+
         var result = new AssignmentResult(strip.RWY);
 
         foreach (var rule in _assignmentRules)
@@ -99,21 +111,25 @@ internal class AutoAssigner
                 if (!string.IsNullOrEmpty(rule.Runway))
                 {
                     result.Runway = rule.Runway;
+                    _logger.LogTrace("Setting runway to {runway}", rule.Runway);
                 }
 
                 if (!string.IsNullOrEmpty(rule.CFL))
                 {
                     result.CFL = rule.CFL;
+                    _logger.LogTrace("Setting CFL to {cfl}", rule.CFL);
                 }
 
                 if (!string.IsNullOrEmpty(rule.SID))
                 {
                     result.SID = GetSIDName(strip, rule.SID);
+                    _logger.LogTrace("Setting SID to {SID}", rule.SID);
                 }
 
                 if (rule.Departures.Count > 0)
                 {
                     result.Departures = rule.Departures;
+                    _logger.LogTrace("Setting departures to {departures}", string.Join(", ", rule.Departures));
                 }
 
                 if (!string.IsNullOrEmpty(rule.AssignDepRunway))
@@ -122,6 +138,7 @@ internal class AutoAssigner
                     if (!string.IsNullOrEmpty(atisRwy))
                     {
                         result.Runway = atisRwy;
+                        _logger.LogTrace("Auto-setting runway to {runway}", atisRwy);
                     }
                 }
             }
@@ -148,6 +165,48 @@ internal class AutoAssigner
         if (!string.IsNullOrEmpty(rule.VFR) && (strip.FDR.FlightRules == "V") != matchAsTrue)
         {
             return false;
+        }
+
+        if (!string.IsNullOrEmpty(rule.ATISRegex) && !string.IsNullOrEmpty(_bayManager.AerodromeState.ATIS))
+        {
+            var regex = new Regex(rule.ATISRegex);
+
+            var res = regex.Match(_bayManager.AerodromeState.ATIS);
+
+            if (res.Success != matchAsTrue)
+            {
+                return false;
+            }
+        }
+
+        if (!string.IsNullOrEmpty(rule.DestRegex))
+        {
+            var regex = new Regex(rule.DestRegex);
+
+            var res = regex.Match(strip.FDR.DesAirport);
+
+            if (res.Success != matchAsTrue)
+            {
+                return false;
+            }
+        }
+
+        if (!string.IsNullOrEmpty(rule.TempAbove) && !string.IsNullOrEmpty(_bayManager.AerodromeState.ATIS))
+        {
+            var reg = _tempRegex.Match(_bayManager.AerodromeState.ATIS);
+
+            if (!reg.Success || reg.Groups.Count != 2 || !int.TryParse(reg.Groups[1].Value, out var temp))
+            {
+                Util.ShowErrorBox("The temperature field was not included in the ATIS, or was invalid.");
+                return false;
+            }
+
+            var minTemp = int.Parse(rule.TempAbove, CultureInfo.InvariantCulture);
+
+            if (minTemp <= temp != matchAsTrue)
+            {
+                return false;
+            }
         }
 
         if (rule.Runway.Count > 0 && rule.Runway.Contains(result.Runway) != matchAsTrue)
@@ -209,9 +268,25 @@ internal class AutoAssigner
             }
         }
 
-        if (rule.SID.Count > 0 && rule.SID.Contains(result.SID) != matchAsTrue)
+        if (rule.SID.Count > 0)
         {
-            return false;
+            var matched = false;
+            var acc_sid = string.IsNullOrEmpty(strip.SID) ? result.SID : strip.SID;
+
+            foreach (var sid in rule.SID)
+            {
+                var regex = new Regex(sid);
+
+                if (regex.IsMatch(acc_sid))
+                {
+                    matched = true;
+                }
+            }
+
+            if (matched != matchAsTrue)
+            {
+                return false;
+            }
         }
 
         if (rule.AtisDepRunway.Count > 0)
@@ -237,6 +312,37 @@ internal class AutoAssigner
 
             // if we matched all the runways, and the rule has been met.
             if (unmatchedRunways.Count == 0 != matchAsTrue)
+            {
+                return false;
+            }
+        }
+
+        if (rule.ZuluTimes.Count > 0)
+        {
+            var matched = false;
+            var curTime = int.Parse(DateTime.UtcNow.ToString("HHmm", CultureInfo.InvariantCulture), CultureInfo.InvariantCulture);
+
+            foreach (var timePair in rule.ZuluTimes)
+            {
+                var timeSet = timePair.Split('-');
+                if (timeSet.Length != 2 || timeSet.Any(x => x.Length != 4 || !x.All(char.IsDigit)))
+                {
+                    Util.LogError(new ArgumentException($"Time {timePair} was invalid."));
+                    continue;
+                }
+
+                var time1 = int.Parse(timeSet[0], CultureInfo.InvariantCulture);
+                var time2 = int.Parse(timeSet[1], CultureInfo.InvariantCulture);
+
+                matched |= curTime > time1 && curTime < time2;
+
+                if (matched)
+                {
+                    break;
+                }
+            }
+
+            if (matched != matchAsTrue)
             {
                 return false;
             }
@@ -286,6 +392,7 @@ internal class AutoAssigner
             }
         }
 
+        _logger.LogTrace("Rule matched.");
         return true;
     }
 
@@ -357,7 +464,6 @@ internal class AutoAssigner
                         if (matchArrs && !matchDeps)
                         {
                             // This sentence is arrivals only.
-
                             currentSentence.Clear();
                             continue;
                         }
@@ -395,7 +501,7 @@ internal class AutoAssigner
             }
         }
 
-        return runways.ToArray();
+        return [.. runways];
     }
 
     public string GetATISDepRunway()
@@ -420,7 +526,6 @@ internal class AutoAssigner
 
     public static string DetermineDepFreq(List<string> freqs)
     {
-
         foreach (var freq in freqs)
         {
             if (IsDepartureFreqAvailable(freq))
